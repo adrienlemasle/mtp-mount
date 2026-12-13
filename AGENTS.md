@@ -355,12 +355,13 @@ ignores `backend=fskit`):
 
 ```toml
 [patch.crates-io]
-fuser = { git = "https://github.com/cberner/fuser", branch = "master" }
+fuser = { git = "https://github.com/cberner/fuser", rev = "8f025fcd4b0822b178b322114966611e98c77940" }
 ```
 
-That patch entry is machine-local and stays out of commits until fuser ships the rewrite (master
-is still versioned 0.19.0 but has breaking changes, e.g. `Filesystem::destroy()` takes `&self`).
-`cargo update` is usually needed afterwards: master's dependency floors are newer than the lock.
+That patch entry is kept out of upstream/main until fuser ships the rewrite (master is still
+versioned 0.19.0 but has breaking changes, e.g. `Filesystem::destroy()` takes `&self`). This branch
+carries it rev-pinned so `cargo update` can't drift it to an untested master HEAD. A first
+`cargo update` is usually needed: master's dependency floors are newer than the lock.
 
 One-time FSKit enablement, when the System Settings toggles refuse to switch (macFUSE issue
 #1194): `pluginkit -e use -i io.macfuse.app.fsmodule.macfuse` (and `…macfuse-local`), add both

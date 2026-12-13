@@ -250,7 +250,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 [[package]]
 name = "fuser"
 version = "0.19.0"
-source = "git+https://github.com/cberner/fuser?branch=master#8f025fcd4b0822b178b322114966611e98c77940"
+source = "git+https://github.com/cberner/fuser?rev=8f025fcd4b0822b178b322114966611e98c77940#8f025fcd4b0822b178b322114966611e98c77940"
 dependencies = [
  "bitflags",
  "libc",
