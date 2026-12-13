@@ -346,6 +346,39 @@ is gone (verified by reverting the fix, which fails that test with `EIO`).
 
   `CARGO_TARGET_DIR=/tmp/target` keeps the container's Linux artifacts out of the host `target/`.
 
+### Building against macFUSE (FSKit backend)
+
+With macFUSE 5.5+ installed, macOS mounts can run entirely in user space through macFUSE's FSKit
+backend — no kernel extension, no Recovery-OS approval. This needs **fuser from git master**
+(unreleased; the released 0.19.0 only knows the libfuse/kext path, whose `fuse_mount_compat25`
+ignores `backend=fskit`):
+
+```toml
+[patch.crates-io]
+fuser = { git = "https://github.com/cberner/fuser", branch = "master" }
+```
+
+That patch entry is machine-local and stays out of commits until fuser ships the rewrite (master
+is still versioned 0.19.0 but has breaking changes, e.g. `Filesystem::destroy()` takes `&self`).
+`cargo update` is usually needed afterwards: master's dependency floors are newer than the lock.
+
+One-time FSKit enablement, when the System Settings toggles refuse to switch (macFUSE issue
+#1194): `pluginkit -e use -i io.macfuse.app.fsmodule.macfuse` (and `…macfuse-local`), add both
+ids to `~/Library/Group Containers/group.com.apple.fskit.settings/enabledModules.plist`, then
+`sudo killall fskitd` so it re-reads the file — without that kill it serves the cached
+"extension not enabled" state. The mountpoint must exist beforehand, and it must be owned by the
+user doing the mount: a root-owned mountpoint (e.g. `sudo mkdir /Volumes/phone`) fails at
+Apple's `ReallyMountVolume` with EPERM, which macFUSE reports only as the generic
+"mount(8) returned 69" — `sudo chown` it to yourself. Verified end to end
+(list/read/write/rename/rm) on macOS 27.2.1 + macFUSE 5.5.0.
+
+macFUSE mounts volumes **non-local** by default, and Finder hides non-local volumes from the
+sidebar, so a mounted phone would be invisible there. `MtpFs::mount_options` therefore adds the
+`local` option on macOS, which makes macFUSE register the volume with DiskArbitration so it shows
+up as a normal drive (macFUSE 5.5.0+, FSKit backend). Don't drop it. The volume then appears in
+Finder under the generic name "macFUSE Volume" rather than the mountpoint name — that's macFUSE
+issue #1181 (FSKit carries no display name on macOS 27), cosmetic and upstream, not ours to fix.
+
 ## Design principles
 
 - **Minimal**: correct POSIX subset, not everything

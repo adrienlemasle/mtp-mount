@@ -1041,6 +1041,11 @@ impl MtpFs {
         } else {
             opts.push(MountOption::RW);
         }
+        // macFUSE mounts volumes non-local by default and Finder hides those from
+        // the sidebar. `local` makes macFUSE register the volume with DiskArbitration
+        // so it shows up as a normal drive (macFUSE 5.5.0+, FSKit backend).
+        #[cfg(target_os = "macos")]
+        opts.push(MountOption::CUSTOM("local".to_string()));
         opts
     }
 
