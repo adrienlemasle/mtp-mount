@@ -1169,7 +1169,7 @@ const NO_REPLACE: RenameFlags = RenameFlags::RENAME_EXCL;
 const NO_REPLACE: RenameFlags = RenameFlags::empty();
 
 impl Filesystem for MtpFs {
-    fn destroy(&mut self) {
+    fn destroy(&self) {
         self.session_ended.store(true, Ordering::SeqCst);
     }
 

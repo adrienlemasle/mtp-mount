@@ -45,3 +45,9 @@ tempfile = "3"
 
 [dev-dependencies]
 assert_cmd = "2.2"
+
+# Machine-local: fuser master mounts via macFUSE's MFMount/FSKit backend (no
+# kext, no libfuse). Unreleased; upstream's supported path for macFUSE 5.5 on
+# macOS 27+. Keep out of the committed Cargo.toml until it ships.
+[patch.crates-io]
+fuser = { git = "https://github.com/cberner/fuser", branch = "master" }
