@@ -249,7 +249,7 @@ struct Inner {
 /// FUSE filesystem backed by an MTP device.
 pub struct MtpFs {
     rt: tokio::runtime::Handle,
-    device: Mutex<MtpDevice>,
+    device: Mutex<Option<MtpDevice>>,
     /// How to reopen the same device after it goes away.
     opener: Arc<dyn DeviceOpener>,
     policy: ReconnectPolicy,
@@ -301,7 +301,7 @@ impl MtpFs {
         } = config;
         Self {
             rt,
-            device: Mutex::new(device),
+            device: Mutex::new(Some(device)),
             opener,
             policy: reconnect,
             unplug,
@@ -382,8 +382,8 @@ impl MtpFs {
             .device
             .lock()
             .unwrap()
-            .capabilities()
-            .supports_partial_download;
+            .as_ref()
+            .is_some_and(|device| device.capabilities().supports_partial_download);
         read_strategy(
             supports_partial_download,
             object_size,
@@ -554,7 +554,7 @@ impl MtpFs {
         }
 
         inner.storages = storages;
-        *self.device.lock().unwrap() = device.clone();
+        *self.device.lock().unwrap() = Some(device.clone());
         inner.inodes.bump_generation();
 
         // Names and sizes are re-read on the next access; the handles behind
@@ -774,7 +774,12 @@ impl MtpFs {
             }
         };
 
-        let supports_rename = self.device.lock().unwrap().supports_rename();
+        let supports_rename = self
+            .device
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|device| device.supports_rename());
 
         if is_retry && supports_rename {
             self.purge_leftover(
@@ -1049,6 +1054,84 @@ impl MtpFs {
         opts
     }
 
+    /// Query storages again when the device reported none at mount time.
+    ///
+    /// Android phones can return an empty storage list while the screen is
+    /// locked or still in charging-only mode, and switching to File Transfer
+    /// can kill the old MTP session. Doing this lazily on root access lets the
+    /// mount recover (reopening the device if needed) without a replug.
+    fn refresh_storages_if_empty(&self) {
+        if !self.inner.lock().unwrap().storages.is_empty() {
+            return;
+        }
+        let query = {
+            let guard = self.device.lock().unwrap();
+            match guard.as_ref() {
+                Some(device) => self.rt.block_on(device.storages()),
+                None => Err(mtp_rs::Error::Disconnected),
+            }
+        };
+        match query {
+            Ok(storages) if storages.is_empty() => {}
+            Ok(storages) => self.install_storages(storages),
+            Err(e) => {
+                debug!("Storage refresh failed ({e}); reopening device");
+                if let Some(storages) = self.reopen_device() {
+                    self.install_storages(storages);
+                }
+            }
+        }
+    }
+
+    fn install_storages(&self, storages: Vec<Storage>) {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.storages.is_empty() {
+            return;
+        }
+        for storage in &storages {
+            inner
+                .inodes
+                .add_storage(storage.id(), storage_name(storage));
+        }
+        inner.dirs_loaded.insert(FUSE_ROOT_INODE, true);
+        let count = storages.len();
+        inner.storages = storages;
+        info!("Device now reports {count} storages");
+    }
+
+    /// Reopen the device after its old handle died (e.g. a USB mode switch),
+    /// returning its storages if the fresh session reports any.
+    fn reopen_device(&self) -> Option<Vec<Storage>> {
+        // Stop the old event loop and release the old handle first.
+        self.event_epoch.fetch_add(1, Ordering::SeqCst);
+        *self.device.lock().unwrap() = None;
+        // The old event loop drops its clone on its next 200ms tick.
+        std::thread::sleep(Duration::from_millis(250));
+
+        let device = match self.opener.open(&self.rt) {
+            Ok(device) => device,
+            Err(e) => {
+                debug!("Reopening device failed: {e}");
+                return None;
+            }
+        };
+        let storages = match self.rt.block_on(device.storages()) {
+            Ok(storages) => storages,
+            Err(e) => {
+                debug!("Reopened device couldn't list storages: {e}");
+                Vec::new()
+            }
+        };
+        *self.device.lock().unwrap() = Some(device.clone());
+        let epoch = self.event_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.spawn_event_loop(device, epoch);
+        if storages.is_empty() {
+            None
+        } else {
+            Some(storages)
+        }
+    }
+
     /// Starts the event monitor for the current session.
     fn spawn_event_loop(&self, device: MtpDevice, epoch: u64) {
         let inner = Arc::clone(&self.inner);
@@ -1179,10 +1262,23 @@ impl Filesystem for MtpFs {
     }
 
     fn init(&mut self, _req: &Request, _config: &mut KernelConfig) -> io::Result<()> {
-        let storages = self
-            .rt
-            .block_on(self.device.lock().unwrap().storages())
-            .map_err(|e: mtp_rs::Error| io::Error::other(e.to_string()))?;
+        let storages = {
+            let guard = self.device.lock().unwrap();
+            let device = guard
+                .as_ref()
+                .ok_or_else(|| io::Error::other("no MTP device"))?;
+            self.rt
+                .block_on(device.storages())
+                .map_err(|e: mtp_rs::Error| io::Error::other(e.to_string()))?
+        };
+
+        if storages.is_empty() {
+            warn!(
+                "Device reported no storages; is the phone locked or still in \
+                 charging-only mode? Unlock it, switch to File Transfer, then \
+                 access the mount again"
+            );
+        }
 
         let mut inner = self.inner.lock().unwrap();
         for storage in &storages {
@@ -1196,7 +1292,13 @@ impl Filesystem for MtpFs {
 
         // Spawn a background task that monitors device events and invalidates
         // cached directory listings when objects are added, removed, or changed.
-        let event_device = self.device.lock().unwrap().clone();
+        let event_device = self
+            .device
+            .lock()
+            .unwrap()
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| io::Error::other("no MTP device"))?;
         self.spawn_event_loop(event_device, self.event_epoch.load(Ordering::SeqCst));
 
         debug!(
@@ -1208,6 +1310,9 @@ impl Filesystem for MtpFs {
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let parent_ino = parent.0;
+        if parent_ino == FUSE_ROOT_INODE {
+            self.refresh_storages_if_empty();
+        }
         let name_str = match name.to_str() {
             Some(s) => s,
             None => {
@@ -1262,6 +1367,9 @@ impl Filesystem for MtpFs {
         mut reply: ReplyDirectory,
     ) {
         let ino_val = ino.0;
+        if ino_val == FUSE_ROOT_INODE {
+            self.refresh_storages_if_empty();
+        }
 
         let mut inner = self.inner.lock().unwrap();
         self.load_dir(&mut inner, ino_val);

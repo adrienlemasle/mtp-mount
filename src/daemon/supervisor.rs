@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use log::{debug, error, info, warn};
 
@@ -45,6 +45,11 @@ use crate::reconnect::ReconnectPolicy;
 
 /// How long a mount gets to leave the filesystem before the daemon complains.
 pub const DEFAULT_UNMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How many times a failed mount is retried before giving up. A replug can
+/// race the previous session's teardown; a short retry lets the device settle.
+const MOUNT_ATTEMPTS: u32 = 3;
+const MOUNT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// A device the daemon knows about.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +148,9 @@ pub struct Supervisor {
     /// Handed to each mount's give-up watcher so it can report back.
     commands: Sender<Command>,
     mounts: HashMap<String, ActiveMount>,
+    /// Set once a previous session's `umount_and_join` has finished, so a
+    /// quick replug waits for the old device handle to be dropped first.
+    pending_joins: HashMap<String, Arc<AtomicBool>>,
 }
 
 impl Supervisor {
@@ -160,6 +168,7 @@ impl Supervisor {
             rt,
             commands,
             mounts: HashMap::new(),
+            pending_joins: HashMap::new(),
         }
     }
 
@@ -217,58 +226,90 @@ impl Supervisor {
             return;
         }
 
-        let path = self.config.mount_root.join(&ident.key);
-        if let Err(e) = std::fs::create_dir_all(&path) {
-            error!("Can't create the mount point {}: {e}", path.display());
-            return;
+        // A quick replug can arrive while the previous session is still
+        // finishing its teardown; that session still holds the old USB handle,
+        // so opening a new one too early fails with "device disconnected". Wait
+        // for the old session to end before mounting the same key again.
+        if let Some(joined) = self.pending_joins.remove(&ident.key) {
+            let deadline = Instant::now() + self.config.unmount_timeout;
+            while !joined.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if !joined.load(Ordering::SeqCst) {
+                warn!(
+                    "The previous session for {} is still ending; mounting anyway",
+                    ident.label
+                );
+            }
         }
 
-        let opener = self.source.opener(&ident);
-        let device = match opener.open(&self.rt) {
-            Ok(device) => device,
-            Err(e) => {
-                error!("Can't open {}: {e}", ident.label);
-                if let Some(hint) = open_failure_hint(&e) {
-                    error!("{hint}");
+        let path = self.config.mount_root.join(&ident.key);
+        let (session, shutdown, fills) = {
+            let mut attempt = 1;
+            loop {
+                if let Err(e) = std::fs::create_dir_all(&path) {
+                    error!("Can't create the mount point {}: {e}", path.display());
+                    return;
                 }
-                let _ = std::fs::remove_dir(&path);
-                return;
-            }
-        };
 
-        let mtp_fs = MtpFs::new(
-            device,
-            opener,
-            self.rt.clone(),
-            MtpFsConfig {
-                read_only: self.config.read_only,
-                spool_dir: self.config.spool_dir.clone(),
-                // Reconnect stays off here for the same reason it's off in the
-                // CLI, only more so: waiting blocks every process touching the
-                // mount, and the daemon has a better answer than waiting. A
-                // device that comes back arrives as a fresh hotplug event and
-                // gets mounted again at the same path, with nothing frozen in
-                // between. Turning this on would trade a mount that reappears
-                // for a desktop that hangs.
-                reconnect: ReconnectPolicy::from_secs(0),
-                full_download_limit: self.config.full_download_limit,
-                // The pretend cable is a test seam for the CLI's reconnect path;
-                // nothing here ever flips it.
-                unplug: UnplugSwitch::default(),
-            },
-        );
+                let opener = self.source.opener(&ident);
+                let device = match opener.open(&self.rt) {
+                    Ok(device) => device,
+                    Err(e) => {
+                        error!("Can't open {}: {e}", ident.label);
+                        if let Some(hint) = open_failure_hint(&e) {
+                            error!("{hint}");
+                        }
+                        let _ = std::fs::remove_dir(&path);
+                        return;
+                    }
+                };
 
-        let shutdown = mtp_fs.shutdown();
-        let fills = mtp_fs.fills();
-        let mut fuse_config = fuser::Config::default();
-        fuse_config.mount_options = mtp_fs.mount_options();
+                let mtp_fs = MtpFs::new(
+                    device,
+                    opener,
+                    self.rt.clone(),
+                    MtpFsConfig {
+                        read_only: self.config.read_only,
+                        spool_dir: self.config.spool_dir.clone(),
+                        // Reconnect stays off here for the same reason it's off in the
+                        // CLI, only more so: waiting blocks every process touching the
+                        // mount, and the daemon has a better answer than waiting. A
+                        // device that comes back arrives as a fresh hotplug event and
+                        // gets mounted again at the same path, with nothing frozen in
+                        // between. Turning this on would trade a mount that reappears
+                        // for a desktop that hangs.
+                        reconnect: ReconnectPolicy::from_secs(0),
+                        full_download_limit: self.config.full_download_limit,
+                        // The pretend cable is a test seam for the CLI's reconnect path;
+                        // nothing here ever flips it.
+                        unplug: UnplugSwitch::default(),
+                    },
+                );
 
-        let session = match fuser::spawn_mount(mtp_fs, &path, &fuse_config) {
-            Ok(session) => session,
-            Err(e) => {
-                error!("Can't mount {} at {}: {e}", ident.label, path.display());
-                let _ = std::fs::remove_dir(&path);
-                return;
+                let shutdown = mtp_fs.shutdown();
+                let fills = mtp_fs.fills();
+                let mut fuse_config = fuser::Config::default();
+                fuse_config.mount_options = mtp_fs.mount_options();
+
+                match fuser::spawn_mount(mtp_fs, &path, &fuse_config) {
+                    Ok(session) => break (session, shutdown, fills),
+                    Err(e) => {
+                        let _ = std::fs::remove_dir(&path);
+                        if attempt < MOUNT_ATTEMPTS {
+                            warn!(
+                                "Can't mount {} at {} (attempt {attempt}/{MOUNT_ATTEMPTS}): {e}; retrying",
+                                ident.label,
+                                path.display()
+                            );
+                            attempt += 1;
+                            std::thread::sleep(MOUNT_RETRY_DELAY);
+                            continue;
+                        }
+                        error!("Can't mount {} at {}: {e}", ident.label, path.display());
+                        return;
+                    }
+                }
             }
         };
 
@@ -349,10 +390,16 @@ impl Supervisor {
                 DEFAULT_STOP_TIMEOUT.as_secs()
             );
         }
+        let joined = Arc::new(AtomicBool::new(false));
+        let joined_flag = Arc::clone(&joined);
+        self.pending_joins.insert(key.to_string(), joined);
         let joining_path = path.clone();
-        std::thread::spawn(move || match session.umount_and_join() {
-            Ok(()) => debug!("The session for {} ended cleanly", joining_path.display()),
-            Err(e) => debug!("The session for {} ended with {e}", joining_path.display()),
+        std::thread::spawn(move || {
+            match session.umount_and_join() {
+                Ok(()) => debug!("The session for {} ended cleanly", joining_path.display()),
+                Err(e) => debug!("The session for {} ended with {e}", joining_path.display()),
+            }
+            joined_flag.store(true, Ordering::SeqCst);
         });
 
         if wait_until_unmounted(&path, self.config.unmount_timeout) {
